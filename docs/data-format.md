@@ -22,8 +22,16 @@ Dokument opisuje trzy warstwy:
 
 ## 1. Pakiet LoRa (węzeł → odbiornik)
 
-Proponuję zwarty pakiet binarny: 16 bajtów, big-endian (`struct` format `>BBHhhhhHH`).
+Proponuję zwarty pakiet binarny: 16 bajtów, big-endian (format `>BBHhhhhHH`; na węźle
+`ustruct.pack`, na RPi `struct.unpack`).
 Krótki pakiet oznacza krótszy czas nadawania, a przy 868 MHz obowiązuje limit duty cycle.
+
+W trybie raw LoRa (`LoRa.LORA`, gniazdo `AF_LORA`/`SOCK_RAW`) w ramce idą dokładnie bajty
+podane do `s.send()`. Pycom nie dodaje adresu ani szyfrowania. Dlatego:
+- `node_id` musi być w payloadzie;
+- odbiornik odbierze każdą ramkę raw LoRa nadaną z tymi samymi ustawieniami radia, więc RPi
+  odrzuca pakiety o długości innej niż 16 B albo z nieznanym `version`;
+- na forum Pycom zgłaszano limit 64 B na payload w trybie raw, a 16 B mieści się z zapasem.
 
 | Bajty | Pole | Typ | Jednostka / skala | Uwagi |
 | --- | --- | --- | --- | --- |
@@ -37,8 +45,10 @@ Krótki pakiet oznacza krótszy czas nadawania, a przy 868 MHz obowiązuje limit
 | 12–13 | `n_samples` | u16 | — | ile próbek uśredniono |
 | 14–15 | `battery_mv` | u16 | mV | niepotrzebne do alarmów, przydatne do diagnozy FAULT |
 
-**Węzeł nie wysyła znacznika czasu.** RTC LoPy dryfuje w deep sleep, dlatego czas
-nadaje RPi w chwili odbioru, a `seq` pozwala wykryć zgubione pakiety.
+**Węzeł nie wysyła znacznika czasu.** RTC LoPy trzeba ustawić przez `rtc.init()` albo
+`rtc.ntp_sync()`, a NTP wymaga sieci, której w terenie nie ma. Na forum Pycom zgłaszano
+też gubienie czasu przy deep sleep. Dlatego czas nadaje RPi w chwili odbioru, a `seq`
+pozwala wykryć zgubione pakiety.
 
 Przykład: node 1, seq 42, θx = 0.125°, θy = −0.040°, 18.25 °C / 19.50 °C, 64 próbki, 3712 mV:
 
@@ -50,15 +60,20 @@ Przykład: node 1, seq 42, θx = 0.125°, θy = −0.040°, 18.25 °C / 19.50 °
 
 ## 2. Odbiornik → RPi
 
-Odbiornik niczego nie dekoduje. Każdy pakiet przekazuje jako jedną linię tekstu z
-surowym payloadem w hex oraz parametrami radia:
+Odbiornik niczego nie dekoduje. Każdy pakiet wypisuje przez `print()` jako jedną linię
+tekstu z surowym payloadem w hex oraz parametrami radia z `lora.stats()`:
 
 ```
 RX 0101002A007DFFD80721079E00400E80 rssi=-97 snr=7.5
 ```
 
 Wtedy dekodowanie jest w jednym miejscu (Python na RPi), a zmiana formatu pakietu
-nie wymaga flashowania odbiornika.
+nie wymaga wgrywania nowego kodu na odbiornik.
+
+Port USB na Expansion Board to UART0 (115200 baud), czyli ten sam kanał, na którym działa
+REPL. Na tym porcie pojawią się też komunikaty startowe, błędy i znak zachęty `>>>`, dlatego
+RPi czyta tylko linie zaczynające się od `RX ` i nic na ten port nie wysyła
+(np. Ctrl-C przerwałby skrypt odbiornika).
 
 ---
 
@@ -86,7 +101,9 @@ ich nie używa i ignoruje nieznane klucze.
 
 ### Konwencja osi (krytyczne dla kierunku „w stronę leja”)
 
-- `theta_x` > 0 oznacza, że czujnik pochyla się w stronę dodatniej osi X płytki. Tak samo dla Y.
+- MPU-9250 podaje przyspieszenia w osiach X/Y/Z, a nie kąty. `theta_x`/`theta_y` liczy
+  firmware węzła, więc znak zależy od jego wzoru. Ustalamy konwencję:
+  `theta_x` > 0 oznacza, że czujnik pochyla się w stronę dodatniej osi X płytki. Tak samo dla Y.
 - `alpha_deg` to kąt od osi X węzła do kierunku *ku lejowi*, mierzony przeciwnie
   do ruchu wskazówek zegara, patrząc z góry.
 - Logika liczy `d = Δθx·cos(α) + Δθy·sin(α)`. Przy złym znaku albo złym `α` przechył ku
@@ -103,6 +120,8 @@ ich nie używa i ignoruje nieznane klucze.
 | `alpha_deg` | `float` | patrz konwencja osi |
 
 ### Wywołanie logiki i wynik
+
+Planowany interfejs, jeszcze niezaimplementowany:
 
 ```python
 evaluate(measurements: list[dict], nodes: list[NodeConfig], config: AlertConfig, now: int)
