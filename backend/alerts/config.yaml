@@ -1,0 +1,26 @@
+# Parametry logiki alarmów (backend/alerts).
+# Wartości robocze dla prototypu, do strojenia na danych z makiety i z terenu.
+
+# Baza θ₀: mediana z pierwszych N pomiarów węzła
+baseline_n: 10
+
+# Mediana krocząca (liczba pomiarów, okno przyczynowe)
+median_window: 5
+
+# Wygładzanie EWMA: y = α·x + (1 − α)·y_poprzednie, 0 < α ≤ 1
+ewma_alpha: 0.3
+
+# Próg zmiany kąta w stronę leja [°]
+angle_threshold_deg: 0.5
+
+# Ile kolejnych pomiarów musi przekraczać próg, żeby uznać poziom 1
+confirm_count: 3
+
+# Minimalny udział składowej w stronę leja w całym ruchu: d/m > direction_ratio
+direction_ratio: 0.7
+
+# Interwał pomiarowy węzłów [s]
+interval_s: 300
+
+# FAULT, gdy od ostatniego pomiaru minęło więcej niż tyle interwałów
+fault_missed_intervals: 3

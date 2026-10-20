@@ -1,0 +1,30 @@
+import numpy as np
+import pytest
+
+from backend.alerts.filters import baseline, ewma, rolling_median
+
+
+def test_baseline_uses_only_first_n_values() -> None:
+    assert baseline([1.0, 3.0, 2.0, 100.0, 100.0], n=3) == 2.0
+
+
+def test_baseline_requires_n_values() -> None:
+    with pytest.raises(ValueError):
+        baseline([1.0, 2.0], n=3)
+
+
+def test_rolling_median_removes_single_spike() -> None:
+    out = rolling_median([0.0, 0.0, 0.0, 9.0, 0.0, 0.0], window=5)
+    np.testing.assert_allclose(out, 0.0)
+
+
+def test_rolling_median_is_causal_with_short_start_window() -> None:
+    np.testing.assert_allclose(rolling_median([1.0, 3.0, 5.0], window=5), [1.0, 2.0, 3.0])
+
+
+def test_ewma() -> None:
+    np.testing.assert_allclose(ewma([0.0, 1.0, 1.0], alpha=0.5), [0.0, 0.5, 0.75])
+
+
+def test_ewma_empty() -> None:
+    assert ewma([], alpha=0.5).size == 0
