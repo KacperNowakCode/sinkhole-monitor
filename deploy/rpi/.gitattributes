@@ -1,0 +1,2 @@
+# Skrypty uruchamiane na RPi muszą mieć końce linii LF, także po checkoutcie na Windowsie
+*.sh text eol=lf
