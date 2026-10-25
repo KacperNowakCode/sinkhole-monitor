@@ -1,0 +1,2 @@
+-r ../../backend/alerts/requirements.txt
+matplotlib>=3.8
