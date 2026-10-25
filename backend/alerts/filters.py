@@ -7,6 +7,7 @@ od pomiarów 0..i, więc przeliczenie całej historii daje to samo co filtr onli
 from __future__ import annotations
 
 import numpy as np
+from numpy.lib.stride_tricks import sliding_window_view
 from numpy.typing import ArrayLike, NDArray
 
 
@@ -22,8 +23,11 @@ def rolling_median(values: ArrayLike, window: int) -> NDArray[np.float64]:
     """Przyczynowa mediana krocząca; na początku serii okno jest krótsze."""
     arr = np.asarray(values, dtype=float)
     out = np.empty_like(arr)
-    for i in range(arr.size):
-        out[i] = np.median(arr[max(0, i - window + 1) : i + 1])
+    head = min(window - 1, arr.size)
+    for i in range(head):
+        out[i] = np.median(arr[: i + 1])
+    if arr.size >= window:
+        out[window - 1 :] = np.median(sliding_window_view(arr, window), axis=1)
     return out
 
 
