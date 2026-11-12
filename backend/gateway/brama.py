@@ -1,10 +1,17 @@
 #!/usr/bin/env python3
-"""Bramka Raspberry Pi: odbiornik LoPy (USB) -> ThingsBoard Cloud (Gateway API)."""
+"""Bramka Raspberry Pi: odbiornik LoPy (USB) -> ThingsBoard Cloud (Gateway API).
+
+Odbiornik wypisuje na USB jedną wiadomość JSON w linii, np.:
+  {"nr": 67, "ok": true, "ax": 0.756, ..., "change": 0.05, "rssi": -15, "snr": 7.0}
+  {"nr": 45, "ok": false, "error": "brak odczytu akcelerometru", "rssi": -28, "snr": 6.0}
+  {"status": "missed", "misses": 2}
+Wszystkie linie, które nie zaczynają się od "{", są pomijane.
+"""
 
 from __future__ import annotations
 
 import os
-import re
+import json
 import time
 import random
 import logging
@@ -16,14 +23,15 @@ from tb_gateway_mqtt import TBGatewayMqttClient
 TB_HOST = os.environ.get("TB_HOST", "mqtt.eu.thingsboard.cloud")
 TOKEN = os.environ.get("TB_TOKEN")
 
-PORT = os.environ.get("TB_PORT", "/dev/ttyUSB0")
+PORT = os.environ.get("TB_PORT", "/dev/ttyACM0")
 BAUD = 115200
 
 SIMULATE = os.environ.get("TB_SIMULATE", "1") == "1"
 
-# TODO: docelowo ramka z LoPy powinna zawierać numer węzła (np. "n=3"),
-#       żeby bramka mogła obsłużyć wiele węzłów. Na razie ramka nie ma
-#       identyfikatora, więc nazwę węzła bierzemy z konfiguracji.
+# TODO: docelowo ramka z LoPy powinna zawierać numer węzła, żeby bramka
+#       mogła obsłużyć wiele węzłów. Na razie ramka nie ma identyfikatora
+#       ("nr" to numer pobudki, NIE numer węzła), więc nazwę węzła bierzemy
+#       z konfiguracji.
 NODE = os.environ.get("TB_NODE", "Wezel 1")
 
 RECONNECT_DELAY = 5  # s, przerwa przed ponownym otwarciem portu USB
@@ -44,27 +52,14 @@ gw.connect()
 
 _connected = set()
 
-# Linia pomiaru, np.:
-# #2 ax=-0.322 ay=-0.802 az=-0.157 |g|=0.878 | roll=-101.08 pitch=21.49 tilt=100.30 | zmiana=109.88
-# Po "=" mogą wystąpić spacje, liczby mogą być ujemne.
-def _num(name: str) -> str:
-    """Liczba (może być ujemna) z dowolną liczbą spacji przed nią."""
-    return rf"\s*(?P<{name}>-?\d+(?:\.\d+)?)"
-
-
-LINE_RE = re.compile(
-    r"^#(?P<seq>\d+)\s+"
-    r"ax=" + _num("ax") + r"\s+"
-    r"ay=" + _num("ay") + r"\s+"
-    r"az=" + _num("az") + r"\s+"
-    r"\|g\|=" + _num("g") + r"\s*\|\s*"
-    r"roll=" + _num("roll") + r"\s+"
-    r"pitch=" + _num("pitch") + r"\s+"
-    r"tilt=" + _num("tilt") + r"\s*\|\s*"
-    r"zmiana=" + _num("zmiana") + r"\s*$"
-)
-
-FLOAT_FIELDS = ("ax", "ay", "az", "g", "roll", "pitch", "tilt", "zmiana")
+# Pola pomiaru: nazwa w JSON z LoPy -> nazwa w ThingsBoard.
+# "change" wysyłamy jako "zmiana", żeby nie psuć istniejących wykresów.
+MEASUREMENT_FIELDS = {
+    "ax": "ax", "ay": "ay", "az": "az", "g": "g",
+    "roll": "roll", "pitch": "pitch", "tilt": "tilt",
+    "change": "zmiana",
+}
+RADIO_FIELDS = ("rssi", "snr")
 
 
 def publish(m: dict):
@@ -87,31 +82,92 @@ def publish(m: dict):
 
 
 def from_lopy_line(line: str) -> dict | None:
-    """Zamienia linię pomiaru z LoPy na słownik telemetrii.
+    """Zamienia linię JSON z odbiornika na słownik telemetrii.
 
-    Zwraca None dla linii, które nie są pomiarem (start, WHO_AM_I, puste...).
+    Zwraca None dla linii, które nie są wiadomością JSON (log startu,
+    komunikaty "#", "Czekam na wiadomosci..." itp.) albo są uszkodzone.
+    Wynik ma pole "kind": "measurement", "sensor_error" albo "missed".
     """
-    match = LINE_RE.match(line)
-    if not match:
+    if not line.startswith("{"):
         return None
 
     try:
-        m = {k: float(match.group(k)) for k in FLOAT_FIELDS}
-        m["seq"] = int(match.group("seq"))  # numer pobudki, NIE numer węzła
+        d = json.loads(line)
+    except ValueError:
+        log.warning("Uszkodzona linia JSON (pomijam): %r", line)
+        return None
+
+    if not isinstance(d, dict):
+        return None
+
+    # Węzeł nie ma zegara - znacznik czasu nadajemy w chwili odbioru (ms).
+    m = {"node_id": NODE, "ts": int(time.time() * 1000)}
+
+    try:
+        # 3. Zgubiony pakiet: {"status": "missed", "misses": 2}
+        if "status" in d:
+            m["kind"] = "missed"
+            m["misses"] = int(d.get("misses", 0))
+            return m
+
+        if "nr" not in d:
+            log.warning("Linia JSON bez pola 'nr' (pomijam): %r", line)
+            return None
+
+        m["seq"] = int(d["nr"])  # numer pobudki, NIE numer węzła
+        m["ok"] = bool(d.get("ok", False))
+        for key in RADIO_FIELDS:
+            if d.get(key) is not None:
+                m[key] = float(d[key])
+
+        # 1. Poprawny pomiar
+        if m["ok"]:
+            m["kind"] = "measurement"
+            for src, dst in MEASUREMENT_FIELDS.items():
+                if d.get(src) is not None:
+                    m[dst] = float(d[src])
+            return m
+
+        # 2. Błąd czujnika: brak pól pomiarowych, jest opis błędu
+        m["kind"] = "sensor_error"
+        m["error"] = str(d.get("error", "nieznany blad czujnika"))
+        return m
+
     except (ValueError, TypeError) as e:
         log.warning("Blad parsowania linii %r: %s", line, e)
         return None
 
-    m["node_id"] = NODE
-    # Węzeł nie ma zegara - znacznik czasu nadajemy w chwili odbioru (ms).
-    m["ts"] = int(time.time() * 1000)
-    return m
+
+def handle(m: dict, state: dict):
+    """Loguje wiadomość, wykrywa przerwy w numeracji i wysyła do ThingsBoard."""
+    kind = m.pop("kind")
+
+    if kind == "missed":
+        log.warning("Odbiornik zglasza zgubione pakiety: misses=%d", m["misses"])
+    else:
+        last = state.get("last_seq")
+        if last is not None and m["seq"] > last + 1:
+            log.warning("Przerwa w numeracji: nr %d -> %d", last, m["seq"])
+        state["last_seq"] = m["seq"]
+
+        if kind == "sensor_error":
+            log.warning("Blad czujnika w wezle: nr=%d (%s)", m["seq"], m["error"])
+
+    try:
+        publish(m)
+        if kind == "measurement":
+            log.info("Wyslano: %s nr=%d zmiana=%s rssi=%s",
+                     m["node_id"], m["seq"], m.get("zmiana"), m.get("rssi"))
+        else:
+            log.info("Wyslano (%s): %s", kind, m["node_id"])
+    except Exception:
+        log.exception("Blad wysylki do ThingsBoard")
 
 
 def run_real():
     import serial
 
-    last_seq = None
+    state = {}
 
     while True:
         try:
@@ -119,31 +175,17 @@ def run_real():
                 log.info("Slucham %s @ %d...", PORT, BAUD)
 
                 while True:
-                    line = ser.readline().decode("utf-8", "ignore").strip()
+                    line = ser.readline().decode("utf-8", "replace").strip()
                     if not line:
                         continue
 
                     log.debug("Odebrano: %s", line)
                     m = from_lopy_line(line)
-
                     if m is None:
-                        # Linie startowe / diagnostyczne - pomijamy.
-                        if line.startswith("#"):
-                            log.warning("Nie rozpoznano linii pomiaru: %r", line)
-                        continue
+                        continue  # log startu, komunikaty "#" itp.
 
-                    log.info("Odebrano pomiar: %s", line)
-                    if last_seq is not None and m["seq"] > last_seq + 1:
-                        log.warning("Zgubione pomiary: seq %d -> %d",
-                                    last_seq, m["seq"])
-                    last_seq = m["seq"]
-
-                    try:
-                        publish(m)
-                        log.info("Wyslano: %s seq=%d zmiana=%.2f",
-                                 m["node_id"], m["seq"], m["zmiana"])
-                    except Exception:
-                        log.exception("Blad wysylki do ThingsBoard")
+                    log.info("Odebrano: %s", line)
+                    handle(m, state)
 
         except serial.SerialException as e:
             log.error("Blad portu %s: %s. Ponowna proba za %d s.",
@@ -152,35 +194,35 @@ def run_real():
 
 
 def run_sim():
+    """Generuje linie w tym samym formacie co odbiornik i przepuszcza je przez parser."""
     log.info("TRYB SYMULACJI - dane co 3 sekundy (wezel: %s)", NODE)
-    seq = 0
+    state = {}
+    nr = 0
 
     while True:
-        seq += 1
-        ax = round(random.uniform(-1, 1), 3)
-        ay = round(random.uniform(-1, 1), 3)
-        az = round(random.uniform(-1, 1), 3)
+        nr += 1
+        roll = random.uniform(-180, 180)
+        if random.random() < 0.05:
+            d = {"status": "missed", "misses": 1}
+        elif random.random() < 0.05:
+            d = {"nr": nr, "ok": False, "error": "brak odczytu akcelerometru",
+                 "rssi": random.randint(-60, -10), "snr": round(random.uniform(3, 9), 1)}
+        else:
+            ax, ay, az = (round(random.uniform(-1, 1), 3) for _ in range(3))
+            d = {
+                "nr": nr, "ok": True, "ax": ax, "ay": ay, "az": az,
+                "g": round((ax ** 2 + ay ** 2 + az ** 2) ** 0.5, 3),
+                "roll": round(roll, 2),
+                "pitch": round(random.uniform(-90, 90), 2),
+                "tilt": round(random.uniform(0, 180), 2),
+                "change": round(random.uniform(0, 5), 2),
+                "rssi": random.randint(-60, -10),
+                "snr": round(random.uniform(3, 9), 1),
+            }
 
-        m = {
-            "node_id": NODE,
-            "ts": int(time.time() * 1000),
-            "ax": ax,
-            "ay": ay,
-            "az": az,
-            "g": round((ax ** 2 + ay ** 2 + az ** 2) ** 0.5, 3),
-            "roll": round(random.uniform(-180, 180), 2),
-            "pitch": round(random.uniform(-90, 90), 2),
-            "tilt": round(random.uniform(0, 180), 2),
-            "zmiana": round(random.uniform(0, 5), 2),
-            "seq": seq,
-        }
-
-        try:
-            publish(m)
-            log.info("Wyslano: %s seq=%d zmiana=%.2f",
-                     m["node_id"], m["seq"], m["zmiana"])
-        except Exception:
-            log.exception("Blad wysylki do ThingsBoard")
+        m = from_lopy_line(json.dumps(d))
+        if m:
+            handle(m, state)
 
         time.sleep(3)
 
