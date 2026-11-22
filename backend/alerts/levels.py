@@ -31,7 +31,8 @@ class AlertLevel(Enum):
 class NodeConfig:
     node_id: str
     is_reference: bool
-    alpha_deg: float = 0.0
+    # Kąt od osi X węzła do kierunku ku lejowi; None = alarm przy przechyle w dowolnym kierunku
+    alpha_deg: float | None = 0.0
 
 
 @dataclass(frozen=True)
@@ -53,9 +54,12 @@ def evaluate(
 
     `measurements` to rekordy wszystkich węzłów w dowolnej kolejności, od instalacji
     (baza θ₀ to mediana z pierwszych N). Pomiary nieznanych węzłów są pomijane.
+
+    Węzeł referencyjny jest opcjonalny (najwyżej jeden). Bez niego nic nie jest odejmowane
+    i nie ma poziomu 2 (prototyp z jednym czujnikiem).
     """
     nodes = list(nodes)
-    reference = _single_reference(nodes)
+    reference = _reference(nodes)
     series = _group_by_node(measurements, {n.node_id for n in nodes})
 
     levels: dict[str, AlertLevel] = {}
@@ -63,18 +67,18 @@ def evaluate(
         if _is_stale(series[node.node_id], config, now):
             levels[node.node_id] = AlertLevel.FAULT
 
-    if levels.get(reference.node_id) is AlertLevel.FAULT:
+    if reference is not None and levels.get(reference.node_id) is AlertLevel.FAULT:
         # Bez referencji nie da się odjąć zmian wspólnych dla całego terenu
         return {n.node_id: AlertLevel.FAULT for n in nodes}
 
-    ref = _filtered_delta(series[reference.node_id], config)
+    ref = _filtered_delta(series[reference.node_id], config) if reference is not None else None
     measuring = [n for n in nodes if not n.is_reference]
 
     for node in nodes:
         if node.node_id in levels:
             continue
         # Referencja nie alarmuje; bez bazy referencji (za mało pomiarów) nie ma czego odjąć
-        if node.is_reference or ref is None:
+        if node.is_reference or (reference is not None and ref is None):
             levels[node.node_id] = AlertLevel.NORMAL
             continue
         filtered = _filtered_delta(series[node.node_id], config)
@@ -95,14 +99,14 @@ def evaluate(
     return {n.node_id: levels[n.node_id] for n in nodes}
 
 
-def _single_reference(nodes: list[NodeConfig]) -> NodeConfig:
+def _reference(nodes: list[NodeConfig]) -> NodeConfig | None:
     ids = [n.node_id for n in nodes]
     if len(set(ids)) != len(ids):
         raise ValueError(f"duplicate node_id in {ids}")
     refs = [n for n in nodes if n.is_reference]
-    if len(refs) != 1:
-        raise ValueError(f"expected exactly one reference node, got {len(refs)}")
-    return refs[0]
+    if len(refs) > 1:
+        raise ValueError(f"expected at most one reference node, got {len(refs)}")
+    return refs[0] if refs else None
 
 
 def _group_by_node(
@@ -139,23 +143,33 @@ def _filtered_delta(
 
 
 def _confirmed_toward_sink(
-    node: _FilteredSeries, ref: _FilteredSeries, cfg: NodeConfig, config: AlertConfig
+    node: _FilteredSeries, ref: _FilteredSeries | None, cfg: NodeConfig, config: AlertConfig
 ) -> bool:
     """Kroki 4–6 z potwierdzeniem i histerezą.
 
-    Poziom 1 włącza się po `confirm_count` kolejnych pomiarach w stronę leja i trzyma się, dopóki
-    d ≥ hysteresis_ratio · próg; gaśnie przy pierwszym pomiarze poniżej tej wartości.
+    Poziom 1 włącza się po `confirm_count` kolejnych pomiarach z przechyłem powyżej progu i trzyma się,
+    dopóki przechył ≥ hysteresis_ratio · próg; gaśnie przy pierwszym pomiarze poniżej tej wartości.
+    Przechył to składowa w stronę leja (d) albo, gdy alpha_deg is None, cała zmiana (m).
+    Bez referencji (ref is None) nic nie jest odejmowane.
     """
-    # Węzły nie mierzą w tych samych chwilach: bierzemy ostatni pomiar referencji z ts ≤ ts węzła
-    idx = np.searchsorted(ref.ts, node.ts, side="right") - 1
-    has_ref = idx >= 0
-    idx = np.clip(idx, 0, None)
+    if ref is None:
+        dx, dy = node.dx, node.dy
+        has_ref = np.ones(node.ts.size, dtype=bool)
+    else:
+        # Węzły nie mierzą w tych samych chwilach: bierzemy ostatni pomiar referencji z ts ≤ ts węzła
+        idx = np.searchsorted(ref.ts, node.ts, side="right") - 1
+        has_ref = idx >= 0
+        idx = np.clip(idx, 0, None)
+        dx = node.dx - ref.dx[idx]
+        dy = node.dy - ref.dy[idx]
 
-    dx = node.dx - ref.dx[idx]
-    dy = node.dy - ref.dy[idx]
-    d, m = project_to_sink(dx, dy, cfg.alpha_deg)
-    flags = is_toward_sink(d, m, config.angle_threshold_deg, config.direction_ratio) & has_ref
-    hold = (d >= config.hysteresis_ratio * config.angle_threshold_deg) & has_ref
+    if cfg.alpha_deg is None:
+        tilt = np.hypot(dx, dy)
+        flags = (tilt > config.angle_threshold_deg) & has_ref
+    else:
+        tilt, m = project_to_sink(dx, dy, cfg.alpha_deg)
+        flags = is_toward_sink(tilt, m, config.angle_threshold_deg, config.direction_ratio) & has_ref
+    hold = (tilt >= config.hysteresis_ratio * config.angle_threshold_deg) & has_ref
 
     active = False
     run = 0
