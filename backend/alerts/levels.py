@@ -1,7 +1,7 @@
-"""Poziomy alarmu per węzeł (kroki 2–6 potoku, poziomy 0–2 i FAULT).
+"""Poziomy alarmu per węzeł (kroki 2–6 potoku, poziomy 0–2, FAULT, histereza).
 
 Jeszcze niezaimplementowane: kompensacja temperatury (krok 1), tempo z regresji
-i CUSUM (krok 7), poziom 3, histereza.
+i CUSUM (krok 7), poziom 3.
 """
 
 from __future__ import annotations
@@ -141,7 +141,11 @@ def _filtered_delta(
 def _confirmed_toward_sink(
     node: _FilteredSeries, ref: _FilteredSeries, cfg: NodeConfig, config: AlertConfig
 ) -> bool:
-    """Kroki 4–6 i potwierdzenie: ostatnie `confirm_count` pomiarów w stronę leja."""
+    """Kroki 4–6 z potwierdzeniem i histerezą.
+
+    Poziom 1 włącza się po `confirm_count` kolejnych pomiarach w stronę leja i trzyma się, dopóki
+    d ≥ hysteresis_ratio · próg; gaśnie przy pierwszym pomiarze poniżej tej wartości.
+    """
     # Węzły nie mierzą w tych samych chwilach: bierzemy ostatni pomiar referencji z ts ≤ ts węzła
     idx = np.searchsorted(ref.ts, node.ts, side="right") - 1
     has_ref = idx >= 0
@@ -151,9 +155,17 @@ def _confirmed_toward_sink(
     dy = node.dy - ref.dy[idx]
     d, m = project_to_sink(dx, dy, cfg.alpha_deg)
     flags = is_toward_sink(d, m, config.angle_threshold_deg, config.direction_ratio) & has_ref
+    hold = (d >= config.hysteresis_ratio * config.angle_threshold_deg) & has_ref
 
-    k = config.confirm_count
-    return flags.size >= k and bool(flags[-k:].all())
+    active = False
+    run = 0
+    for flag, keep in zip(flags, hold):
+        run = run + 1 if flag else 0
+        if not active:
+            active = run >= config.confirm_count
+        elif not keep:
+            active = False
+    return active
 
 
 def _is_calm(ref: _FilteredSeries, config: AlertConfig) -> bool:
