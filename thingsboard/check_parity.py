@@ -14,11 +14,7 @@ Kod wyjścia 1, gdy którykolwiek poziom się różni.
 from __future__ import annotations
 
 import argparse
-import json
-import os
 import sys
-import urllib.error
-import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -26,6 +22,8 @@ import numpy as np
 
 from backend.alerts import AlertConfig, AlertLevel, evaluate, load_config
 from tools.simulate_alerts.scenarios import NODES, Scenario, build_scenarios
+
+from .tbclient import TbError, ThingsBoard
 
 SCRIPT_PATH = Path(__file__).with_name("site_level.tbel")
 ROLLING_LIMIT = 40  # tyle samo w konfiguracji pola obliczeniowego
@@ -79,23 +77,8 @@ def script_arguments(
     return args
 
 
-def run_script(base_url: str, api_key: str, expression: str, arguments: dict[str, Any]) -> dict[str, Any]:
-    body = json.dumps({"expression": expression, "arguments": arguments}).encode("utf-8")
-    req = urllib.request.Request(
-        base_url.rstrip("/") + "/api/calculatedField/testScript",
-        data=body,
-        method="POST",
-        headers={"X-Authorization": f"ApiKey {api_key}", "Content-Type": "application/json"},
-    )
-    with urllib.request.urlopen(req, timeout=60) as resp:
-        result = json.loads(resp.read())
-    if result.get("error"):
-        raise RuntimeError(f"błąd skryptu TBEL: {result['error']}")
-    return json.loads(result["output"])
-
-
 def check_scenario(
-    scenario: Scenario, config: AlertConfig, stride: int, base_url: str, api_key: str, expression: str
+    scenario: Scenario, config: AlertConfig, stride: int, tb: ThingsBoard, expression: str
 ) -> list[str]:
     measurements = sorted(scenario.measurements, key=lambda m: m["ts"])
     steps = sorted({m["ts"] for m in measurements})[config.baseline_n :: stride]
@@ -104,7 +87,7 @@ def check_scenario(
     for now in steps:
         history = [m for m in measurements if m["ts"] <= now]
         expected = {nid: level_code(lvl) for nid, lvl in evaluate(history, NODES, config, now).items()}
-        output = run_script(base_url, api_key, expression, script_arguments(history, now, cfg, config))
+        output = tb.run_script(expression, script_arguments(history, now, cfg, config))
         actual = {nid: output[f"level_{ROLES[nid]}"] for nid in expected}
         if actual != expected:
             hours = (now - measurements[0]["ts"]) / 3600
@@ -123,11 +106,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     sys.stdout.reconfigure(encoding="utf-8")
 
-    base_url = os.environ.get("THINGSBOARD_URL")
-    api_key = os.environ.get("THINGSBOARD_API_KEY")
-    if not base_url or not api_key:
-        parser.error("ustaw zmienne środowiskowe THINGSBOARD_URL i THINGSBOARD_API_KEY")
-
+    tb = ThingsBoard()
     config = load_config()
     expression = SCRIPT_PATH.read_text(encoding="utf-8")
     scenarios = build_scenarios(config, hours=args.hours)
@@ -137,9 +116,9 @@ def main(argv: list[str] | None = None) -> int:
     total = 0
     try:
         for scenario in scenarios:
-            total += len(check_scenario(scenario, config, args.stride, base_url, api_key, expression))
-    except urllib.error.HTTPError as e:
-        print(f"HTTP {e.code}: {e.read().decode('utf-8', 'replace')[:500]}", file=sys.stderr)
+            total += len(check_scenario(scenario, config, args.stride, tb, expression))
+    except TbError as e:
+        print(e, file=sys.stderr)
         return 2
     print(f"\nRazem różnic: {total}")
     return 1 if total else 0
