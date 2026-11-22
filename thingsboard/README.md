@@ -7,6 +7,11 @@ field) ThingsBoard 4.4. Instancja: ThingsBoard Cloud EU, wersja 4.4.1 PE.
 | --- | --- |
 | `site_level.tbel` | skrypt TBEL pola obliczeniowego, odpowiednik `evaluate` |
 | `check_parity.py` | porównuje skrypt z Pythonem na scenariuszach symulatora, bez zmian w ThingsBoard |
+| `configure.py` | zakłada asset, relacje, atrybuty, pole obliczeniowe i reguły alarmów (idempotentny) |
+| `replay.py` | odtwarza scenariusze jako telemetrię środowiska testowego i porównuje z Pythonem |
+| `tbclient.py` | minimalny klient REST (adres i klucz ze zmiennych środowiskowych) |
+
+Wszystkie narzędzia czytają `THINGSBOARD_URL` i `THINGSBOARD_API_KEY` ze zmiennych środowiskowych.
 
 ## Jak to działa
 
@@ -79,6 +84,55 @@ python -m thingsboard.check_parity --scenario both-tilt --stride 1
 Skrypt korzysta z `/api/calculatedField/testScript` (wymaga konta TENANT_ADMIN). Ten endpoint wykonuje
 TBEL na serwerze i niczego nie zapisuje.
 
+## Konfiguracja w ThingsBoard
+
+```bash
+python -m thingsboard.configure --site test --dry-run   # pokaż, co zostanie zapisane
+python -m thingsboard.configure --site test             # środowisko testowe
+python -m thingsboard.configure --site prod             # prawdziwe węzły Wezel 1–3
+```
+
+Skrypt zakłada na assecie zapadliska:
+- pole obliczeniowe **„Poziom alarmu zapadliska”** (SCRIPT, `site_level.tbel`). Wynik zapisuje z
+  `processCfs`, żeby uruchamiał reguły alarmów;
+- regułę alarmu **„Ruch w stronę leja”**: WARNING przy `site_level ≥ 1`, MAJOR przy `site_level = 2`,
+  gaśnie przy `site_level < 1`;
+- regułę alarmu **„Brak danych z węzła”**: MINOR przy `fault ≥ 1`, gaśnie przy `fault = 0`.
+
+Na prawdziwych węzłach zapisuje tylko `inactivityTimeout` (3 interwały). Profili, telemetrii ani
+atrybutu `level` nie zmienia. Istniejące bazy θ₀ i `alpha_deg` w `alert_config` są zachowywane.
+
+**Środowisko testowe** ma węzły jako assety „TEST Wezel 1–3” (typ „Wezel TEST”), a nie urządzenia,
+bo plan ThingsBoard ma limit 5 urządzeń i wszystkie są zajęte. Pole obliczeniowe czyta telemetrię
+assetów tak samo jak urządzeń. Assety nie mają stanu aktywności, więc `active` ustawia się ręcznie, co
+pozwala testować FAULT.
+
+**Powiadomienia:** domyślne reguły tenanta „New alarm” i „Alarm update” wysyłają każdy alarm do
+dzwonka w ThingsBoard (administratorzy tenanta). Dla prawdziwego assetu trzeba dodać e-mail.
+
+## Test na środowisku testowym
+
+```bash
+python -m thingsboard.replay                 # wszystkie scenariusze poza dropout, paczki co 30 min
+python -m thingsboard.replay --fault-test    # FAULT i alarm „Brak danych z węzła”
+```
+
+`replay.py` przed każdym scenariuszem czyści telemetrię węzłów testowych i zapisuje pole obliczeniowe
+ponownie, żeby wyzerować jego stan. Wynik pola ma znacznik czasu obliczenia, a nie pomiaru, dlatego
+narzędzie czeka, aż wynik przestanie się zmieniać.
+
+**Wyniki (22.11.2026):**
+- 9 scenariuszy po 14 h (bez `dropout`), 252 punkty kontrolne: **0 różnic** względem Pythona;
+- alarm „Ruch w stronę leja”: WARNING w `slow-tilt`, MAJOR w `both-tilt`, fałszywy WARNING w
+  `temperature-uneven` (brak kompensacji temperatury), brak w pozostałych;
+- `--fault-test`: FAULT n2, FAULT wszystkich przy braku referencji i powrót do normy; alarm
+  „Brak danych z węzła” podniesiony i wygaszony.
+
+W `temperature-uneven` alarm raz zgasł i zapalił się ponownie wewnątrz jednej paczki: dane n1 doszły
+przed danymi referencji, więc wspólny dryf nie został chwilowo odjęty. Przy prawdziwych węzłach
+opóźnienie to najwyżej jeden interwał, ale ten sam mechanizm może w pobliżu progu powodować miganie
+alarmu. To argument za histerezą (gaśnięcie poniżej 70% progu).
+
 ## TBEL: pułapki znalezione przy porcie
 
 - Przykład w dokumentacji `testScript` nie działa w 4.4.1: okno `TS_ROLLING` nie przyjmuje `limit`, a
@@ -88,14 +142,12 @@ TBEL na serwerze i niczego nie zapisuje.
 - Listy `values` z argumentów TS_ROLLING można tylko czytać bezpośrednio (`rx.values[i]`). Przypisanie
   do zmiennej kończy się błędem „Unsupported value type”.
 - Atrybut JSON przychodzi jako mapa. Skrypt obsługuje też postać tekstową (`JSON.parse`).
+- Reguły alarmów (typ ALARM) zapisuje się przez `/api/calculatedField` albo `/api/alarm/rule`, ale
+  listuje tylko przez `/api/alarm/rules/{entityType}/{entityId}`. Nie ma ich na liście pól obliczeniowych.
 
 ## Dalsze kroki
 
-1. **Środowisko testowe:** asset „Zapadlisko TEST”, 3 urządzenia testowe, to samo pole obliczeniowe i
-   reguły alarmów. Odtworzenie scenariuszy symulatora jako telemetrii i porównanie z Pythonem.
-2. **Reguły alarmów** (w 4.4 to pole obliczeniowe typu ALARM na assecie):
-   - „Ruch w stronę leja”: WARNING przy `site_level ≥ 1`, MAJOR przy `site_level = 2`, gaśnie przy 0;
-   - „Brak danych”: MINOR przy `fault ≥ 1`, gaśnie przy 0.
-3. **Powiadomienia:** dla testów tylko w ThingsBoard (dzwonek), dla prawdziwego assetu także e-mail.
-4. **Asset „Zapadlisko”** z prawdziwymi węzłami: relacje, `alert_config`, `inactivityTimeout`,
-   pole obliczeniowe. Bazy θ₀ dopiero po zamontowaniu węzłów.
+1. **Asset „Zapadlisko”** z prawdziwymi węzłami: `configure --site prod`. Bazy θ₀ (`baseline_x/y` w
+   `alert_config`) ustawić dopiero po zamontowaniu węzłów, z pierwszych spokojnych pomiarów.
+2. **Potwierdzenie mapowania osi** (`AXIS_KEYS` w `configure.py`) i `alpha_deg` każdego węzła.
+3. **E-mail** przy alarmach prawdziwego assetu.
