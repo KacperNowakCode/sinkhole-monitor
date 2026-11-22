@@ -97,7 +97,15 @@ Skrypt zakłada na assecie zapadliska:
   `processCfs`, żeby uruchamiał reguły alarmów;
 - regułę alarmu **„Ruch w stronę leja”**: WARNING przy `site_level ≥ 1`, MAJOR przy `site_level = 2`,
   gaśnie przy `site_level < 1`;
-- regułę alarmu **„Brak danych z węzła”**: MINOR przy `fault ≥ 1`, gaśnie przy `fault = 0`.
+- regułę alarmu **„Brak danych z węzła”**: MINOR, gdy którykolwiek węzeł ma `active = false`, gaśnie,
+  gdy wszystkie są aktywne. Reguła czyta `active` bezpośrednio, a nie `fault` z pola poziomów (patrz niżej).
+
+**Ważne:** ThingsBoard nie uruchamia pola obliczeniowego, gdy argument TS_ROLLING nie ma żadnej
+wartości w oknie czasu („Required arguments are missing”). Dlatego:
+- okno argumentów to 30 dni, żeby węzeł milczący przez kilka dni nie blokował obliczeń dla pozostałych;
+- alarm „Brak danych z węzła” nie zależy od pola poziomów, bo to pole nie liczy się właśnie wtedy, gdy
+  węzły milczą;
+- pole poziomów zacznie działać dopiero, gdy **wszystkie trzy** węzły wyślą `pitch`/`roll`.
 
 Na prawdziwych węzłach zapisuje tylko `inactivityTimeout` (3 interwały). Profili, telemetrii ani
 atrybutu `level` nie zmienia. Istniejące bazy θ₀ i `alpha_deg` w `alert_config` są zachowywane.
@@ -145,9 +153,22 @@ alarmu. To argument za histerezą (gaśnięcie poniżej 70% progu).
 - Reguły alarmów (typ ALARM) zapisuje się przez `/api/calculatedField` albo `/api/alarm/rule`, ale
   listuje tylko przez `/api/alarm/rules/{entityType}/{entityId}`. Nie ma ich na liście pól obliczeniowych.
 
+## Stan prawdziwego assetu „Zapadlisko” (22.11.2026)
+
+Skonfigurowany przez `configure --site prod`: relacje do Wezel 1–3, `alert_config` (bazy θ₀ puste),
+`inactivityTimeout` = 15 min na węzłach (wcześniej nieustawiony, czyli domyślny), pole poziomów i obie
+reguły alarmów. Atrybuty `level` węzłów, ich profile i telemetria są nietknięte.
+
+- Aktywny alarm **„Brak danych z węzła”**: zgodnie z rzeczywistością, węzły nie nadają od 17.11.
+- Pole poziomów czeka na dane: Wezel 2 i 3 nigdy nie wysłały `pitch`/`roll`.
+
+Wycofanie: usunąć asset „Zapadlisko” (razem z nim znikają relacje, pole obliczeniowe i reguły alarmów)
+oraz atrybut `inactivityTimeout` z Wezel 1–3.
+
 ## Dalsze kroki
 
-1. **Asset „Zapadlisko”** z prawdziwymi węzłami: `configure --site prod`. Bazy θ₀ (`baseline_x/y` w
-   `alert_config`) ustawić dopiero po zamontowaniu węzłów, z pierwszych spokojnych pomiarów.
-2. **Potwierdzenie mapowania osi** (`AXIS_KEYS` w `configure.py`) i `alpha_deg` każdego węzła.
-3. **E-mail** przy alarmach prawdziwego assetu.
+1. **Potwierdzenie mapowania osi** (`AXIS_KEYS` w `configure.py`) i `alpha_deg` każdego węzła.
+2. **Wysyłanie `pitch`/`roll` ze wszystkich węzłów** (firmware).
+3. **Bazy θ₀** (`baseline_x/y` w `alert_config`) po zamontowaniu węzłów, z pierwszych spokojnych pomiarów.
+4. **Histereza:** alarm gaśnie dopiero poniżej 70% progu (patrz miganie w `temperature-uneven`).
+5. **E-mail** przy alarmach prawdziwego assetu.

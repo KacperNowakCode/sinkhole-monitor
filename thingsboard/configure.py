@@ -26,7 +26,9 @@ from .tbclient import TbError, ThingsBoard
 
 SCRIPT_PATH = Path(__file__).with_name("site_level.tbel")
 ROLLING_LIMIT = 40
-ROLLING_WINDOW_MS = 24 * 3600 * 1000
+# ThingsBoard nie liczy pola, gdy argument TS_ROLLING nie ma żadnej wartości w oknie („Required arguments
+# are missing”); długie okno sprawia, że chwilowo milczący węzeł nie blokuje obliczeń dla pozostałych
+ROLLING_WINDOW_MS = 30 * 24 * 3600 * 1000
 
 SITES: dict[str, dict[str, Any]] = {
     "test": {
@@ -168,6 +170,14 @@ def default_alert_config(config: AlertConfig, existing: Any) -> dict[str, Any]:
     }
 
 
+def active_argument(node_id: dict[str, str]) -> dict[str, Any]:
+    return {
+        "refEntityId": node_id,
+        "refEntityKey": {"key": "active", "type": "ATTRIBUTE", "scope": "SERVER_SCOPE"},
+        "defaultValue": "true",
+    }
+
+
 def level_field_config(nodes: dict[str, dict[str, str]]) -> dict[str, Any]:
     arguments: dict[str, Any] = {
         "alert_config": {"refEntityKey": {"key": "alert_config", "type": "ATTRIBUTE", "scope": "SERVER_SCOPE"}},
@@ -180,11 +190,7 @@ def level_field_config(nodes: dict[str, dict[str, str]]) -> dict[str, Any]:
                 "limit": ROLLING_LIMIT,
                 "timeWindow": ROLLING_WINDOW_MS,
             }
-        arguments[f"{role}_active"] = {
-            "refEntityId": node_id,
-            "refEntityKey": {"key": "active", "type": "ATTRIBUTE", "scope": "SERVER_SCOPE"},
-            "defaultValue": "true",
-        }
+        arguments[f"{role}_active"] = active_argument(node_id)
     return {
         "type": "SCRIPT",
         "arguments": arguments,
@@ -202,10 +208,12 @@ def tbel_rule(expression: str) -> dict[str, Any]:
     return {"condition": {"type": "SIMPLE", "expression": {"type": "TBEL", "expression": expression}}}
 
 
-def alarm_config(key: str, create_rules: dict[str, str], clear_expression: str) -> dict[str, Any]:
+def alarm_config(
+    arguments: dict[str, Any], create_rules: dict[str, str], clear_expression: str
+) -> dict[str, Any]:
     return {
         "type": "ALARM",
-        "arguments": {key: {"refEntityKey": {"key": key, "type": "TS_LATEST"}, "defaultValue": "0"}},
+        "arguments": arguments,
         "createRules": {severity: tbel_rule(expr) for severity, expr in create_rules.items()},
         "clearRule": tbel_rule(clear_expression),
         "propagate": False,
@@ -239,14 +247,19 @@ def configure(tb: ThingsBoard, site: str, inactivity_s: int, dry_run: bool) -> N
 
     print("Pola obliczeniowe:")
     c.ensure_calculated_field(asset_id, CF_LEVEL, "SCRIPT", level_field_config(nodes))
+    site_level = {"site_level": {"refEntityKey": {"key": "site_level", "type": "TS_LATEST"}, "defaultValue": "0"}}
     c.ensure_calculated_field(
         asset_id, CF_ALARM_TILT, "ALARM",
-        alarm_config("site_level", {"MAJOR": "return site_level >= 2;", "WARNING": "return site_level >= 1;"},
+        alarm_config(site_level, {"MAJOR": "return site_level >= 2;", "WARNING": "return site_level >= 1;"},
                      "return site_level < 1;"),
     )
+    # FAULT bezpośrednio z `active` węzłów, a nie z wyniku pola poziomów: to pole nie liczy się,
+    # gdy węzły milczą, czyli właśnie wtedy, gdy ten alarm jest potrzebny
+    inactive = " || ".join(f"{role}_active == false" for role in nodes)
     c.ensure_calculated_field(
         asset_id, CF_ALARM_FAULT, "ALARM",
-        alarm_config("fault", {"MINOR": "return fault >= 1;"}, "return fault < 1;"),
+        alarm_config({f"{role}_active": active_argument(node_id) for role, node_id in nodes.items()},
+                     {"MINOR": f"return {inactive};"}, f"return !({inactive});"),
     )
 
 
