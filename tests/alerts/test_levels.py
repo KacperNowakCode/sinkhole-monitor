@@ -128,3 +128,13 @@ def test_hysteresis_after_tilt(config: AlertConfig, after: float, expected: Aler
 def test_hysteresis_does_not_raise_below_threshold(config: AlertConfig) -> None:
     dx = _profile((BASELINE_N, 0.0), (30, 0.42))
     assert _run_profile(config, dx)["n1"] is N
+
+
+def test_angle_near_180_is_not_a_tilt(config: AlertConfig) -> None:
+    # Oś θx krąży wokół ±180° (179.99°, −179.99°), potem węzeł przechyla się o 0.2° (poniżej progu).
+    # Mediana surowych wartości dałaby bazę 0° i zmianę 179.8°, czyli fałszywy alarm
+    dx = [179.99 if i % 2 else -179.99 for i in range(BASELINE_N)] + [179.8] * 10
+    n = len(dx)
+    measurements = [*series("n1", dx, calm(n)), *series("n2", calm(n), calm(n)), *series("ref", calm(n), calm(n))]
+    levels = evaluate(measurements, NODES, config, now=T0 + (n - 1) * INTERVAL_S)
+    assert levels == {"n1": N, "n2": N, "ref": N}

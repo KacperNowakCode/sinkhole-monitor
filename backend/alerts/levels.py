@@ -16,7 +16,7 @@ import numpy as np
 from numpy.typing import NDArray
 
 from .config import AlertConfig
-from .filters import baseline, ewma, rolling_median
+from .filters import angle_baseline, ewma, rolling_median, wrap180
 from .geometry import is_toward_sink, project_to_sink
 
 
@@ -132,7 +132,7 @@ def _filtered_delta(
     axes = []
     for key in ("theta_x", "theta_y"):
         theta = np.array([float(m[key]) for m in series])
-        delta = theta - baseline(theta, config.baseline_n)
+        delta = wrap180(theta - angle_baseline(theta, config.baseline_n))
         axes.append(ewma(rolling_median(delta, config.median_window), config.ewma_alpha))
     ts = np.array([int(m["ts"]) for m in series], dtype=np.int64)
     return _FilteredSeries(ts=ts, dx=axes[0], dy=axes[1])
