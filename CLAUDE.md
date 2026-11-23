@@ -2,7 +2,7 @@
 
 System IoT do monitorowania poszerzania się zapadliska. Węzły LoPy (MicroPython) z czujnikiem nachylenia MPU-9250 i temperatury MCP9808 wysyłają pomiary przez LoRa do odbiornika LoPy podłączonego do Raspberry Pi 3 B+. Serwer na RPi zapisuje dane, filtruje je i generuje alarmy.
 
-Prototyp: 3 węzły pomiarowe (node 1 i node 2 przy leju na jednej linii, node 1 bliżej krawędzi; 1 węzeł referencyjny daleko od leja) + 1 odbiornik.
+Prototyp: **jeden czujnik** (LoPy + MPU-9250, w ThingsBoard urządzenie „Wezel 1”, telemetria `pitch`/`roll`) → LoPy-odbiornik → Raspberry Pi → ThingsBoard. Firmware jest zamknięty, format danych się nie zmieni. Logika działa w ThingsBoard (`thingsboard/`, pola obliczeniowe); `backend/alerts` jest wzorcem w Pythonie i obsługuje też docelowy układ (node 1 i node 2 przy leju, węzeł referencyjny daleko od leja).
 
 ## Mój zakres (Kacper)
 Logika filtrowania i alarmów w `backend/alerts/`. Inne części (firmware, odbiornik, baza, panel) robią inne osoby. Nie modyfikuj plików poza `backend/alerts/` i `tests/alerts/` bez pytania.

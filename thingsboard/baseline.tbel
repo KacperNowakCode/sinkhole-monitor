@@ -1,0 +1,45 @@
+// Normalizacja czujnika: baza θ₀ = mediana z pierwszych baseline_n pomiarów od chwili
+// alert_config.nodes.n1.baseline_since (jak angle_baseline w backend/alerts/filters.py).
+// Pole SCRIPT na assecie zapadliska, poprzedzone przez common.tbel; wynik: atrybut serwerowy `baselines`:
+//   {"n1": {"x": …, "y": …, "since": …, "ts": …}}
+// Bazę liczy raz dla danego baseline_since. Ponowna normalizacja (np. po przestawieniu czujnika) to nowe
+// baseline_since w alert_config: python -m thingsboard.configure --site … --renormalize
+// Argumenty: n1_x, n1_y (TS_ROLLING), alert_config, baselines (ATTRIBUTE).
+//
+// Okno argumentów ma ograniczoną długość: jeśli pole powstanie, gdy od baseline_since przyszło już więcej
+// pomiarów niż mieści okno, bazą zostanie mediana najstarszych pomiarów w oknie.
+
+function nodeBaseline(rx, ry, nodeCfg, old, n) {
+    if (nodeCfg == null) {
+        return null;
+    }
+    var since = nodeCfg.baseline_since;
+    if (old != null && old.since == since) {
+        return old;
+    }
+    var ps = pairs(rx, ry, since);
+    if (ps.size() < n) {
+        return null;
+    }
+    // Mediana względem pierwszego pomiaru (jak angle_baseline w Pythonie): kąty krążące wokół ±180°
+    // nie dają bazy bliskiej 0°
+    var x0 = ps[0].x;
+    var y0 = ps[0].y;
+    var xs = [];
+    var ys = [];
+    for (var i = 0; i < n; i = i + 1) {
+        xs.add(wrap180(ps[i].x - x0));
+        ys.add(wrap180(ps[i].y - y0));
+    }
+    return {"x": x0 + median(xs), "y": y0 + median(ys), "since": since, "ts": ps[n - 1].ts};
+}
+
+var cfg = asMap(alert_config);
+var old = asMap(baselines);
+var b = nodeBaseline(n1_x, n1_y, cfg.nodes.n1, old.n1, toInt(cfg.baseline_n));
+
+// Bez zmian nic nie zapisujemy: zapis `baselines` uruchamia to pole ponownie
+if (b == null || (old.n1 != null && old.n1.since == b.since)) {
+    return {};
+}
+return {"baselines": {"n1": b}};

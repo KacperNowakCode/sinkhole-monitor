@@ -1,81 +1,22 @@
-// Poziom alarmu zapadliska: port backend/alerts/levels.py (evaluate) jako pole obliczeniowe ThingsBoard.
-// Typ SCRIPT, na assecie „Zapadlisko”. Argumenty (szczegóły w thingsboard/README.md):
-//   n1_x, n1_y, n2_x, n2_y, ref_x, ref_y  TS_ROLLING: kąty θx/θy węzłów
-//   n1_active, n2_active, ref_active      ATTRIBUTE: serwerowy `active` węzła (FAULT)
-//   alert_config                          ATTRIBUTE: JSON z parametrami i konfiguracją węzłów
+// Poziom alarmu zapadliska dla jednego czujnika: port backend/alerts/levels.py (evaluate bez węzła
+// referencyjnego). Pole SCRIPT na assecie zapadliska, poprzedzone przez common.tbel. Argumenty:
+//   n1_x, n1_y     TS_ROLLING: kąty θx/θy czujnika (pitch, roll)
+//   n1_active      ATTRIBUTE: serwerowy `active` urządzenia (FAULT)
+//   alert_config   ATTRIBUTE: JSON z parametrami i konfiguracją czujnika
+//   baselines      ATTRIBUTE: baza θ₀ z pola „Normalizacja węzłów” (baseline.tbel)
 // Wynik (telemetria assetu):
-//   level_n1, level_n2, level_ref  -1 = FAULT, 0–2 = poziom alarmu
-//   site_level                     0–2, najwyższy poziom na assecie
-//   fault                          liczba węzłów w FAULT
-//   d_n1, d_n2                     zmiana w stronę leja po filtrach i odjęciu referencji [°]
-//
-// Uwagi o TBEL: dzielenie liczb całkowitych daje double, a indeks listy musi być int,
-// dlatego liczby całkowite z JSON przechodzą przez toInt(), a środek listy liczony jest pętlą.
-// Listy `values` z argumentów TS_ROLLING można tylko czytać bezpośrednio, nie przypisywać do zmiennych.
+//   level_n1    -1 = FAULT, 0 = spokój, 1 = przechył
+//   site_level  0–1, poziom na assecie (alarm „Przechył czujnika”)
+//   fault       1, gdy czujnik nie nadaje
+//   normalized  0 w trakcie normalizacji (brak bazy dla bieżącego baseline_since), potem 1
+//   d_n1        przechył po filtrach [°]: cała zmiana albo składowa w stronę leja (gdy alpha_deg ustawione)
 
-function toInt(v) {
-    var n = 0;
-    while (n < v) {
-        n = n + 1;
-    }
-    return n;
-}
-
-function median(vals) {
-    var s = [];
-    foreach (v : vals) {
-        s.add(v);
-    }
-    for (var a = 1; a < s.size(); a = a + 1) {
-        var key = s[a];
-        var b = a - 1;
-        while (b >= 0 && s[b] > key) {
-            s[b + 1] = s[b];
-            b = b - 1;
-        }
-        s[b + 1] = key;
-    }
-    var n = s.size();
-    var h = 0;
-    while (h + h + 1 < n) {
-        h = h + 1;
-    }
-    if (n % 2 == 1) {
-        return s[h];
-    }
-    return (s[h - 1] + s[h]) / 2.0;
-}
-
-// Pary (ts, θx, θy); obie osie przychodzą w jednym pomiarze, więc mają ten sam ts.
-// rx.values to lista tylko do odczytu, której TBEL nie pozwala przypisać do zmiennej
-function pairs(rx, ry) {
-    var out = [];
-    var i = 0;
-    var j = 0;
-    while (i < rx.values.size() && j < ry.values.size()) {
-        var tx = rx.values[i].ts;
-        var ty = ry.values[j].ts;
-        if (tx == ty) {
-            out.add({"ts": tx, "x": rx.values[i].value, "y": ry.values[j].value});
-            i = i + 1;
-            j = j + 1;
-        } else if (tx < ty) {
-            i = i + 1;
-        } else {
-            j = j + 1;
-        }
-    }
-    return out;
-}
-
-// Kroki 2–3: Δθ od bazy, przyczynowa mediana krocząca, EWMA liczona od początku okna.
-// Okno ~40 pomiarów wystarcza: wpływ początku okna na EWMA to (1 − α)^~35, przy α = 0.3 ok. 1e-6.
-function filtered(series, node, window, alpha) {
+function filtered(series, base, window, alpha) {
     var dxs = [];
     var dys = [];
     foreach (p : series) {
-        dxs.add(p.x - node.baseline_x);
-        dys.add(p.y - node.baseline_y);
+        dxs.add(wrap180(p.x - base.x));
+        dys.add(wrap180(p.y - base.y));
     }
     var out = [];
     var ex = 0.0;
@@ -105,109 +46,58 @@ function filtered(series, node, window, alpha) {
     return out;
 }
 
-// Węzły nie mierzą w tych samych chwilach: ostatni pomiar referencji z ts ≤ ts węzła
-function refAt(refF, ts) {
-    var found = null;
-    foreach (r : refF) {
-        if (r.ts <= ts) {
-            found = r;
-        }
+// Przechył jednego pomiaru: cała zmiana (alpha_deg == null) albo składowa w stronę leja z warunkiem d/m
+function tilt(p, node, cfg) {
+    var m = Math.sqrt(p.dx * p.dx + p.dy * p.dy);
+    if (node.alpha_deg == null) {
+        return {"ok": m > cfg.angle_threshold_deg, "d": m};
     }
-    return found;
-}
-
-// Kroki 4–6 dla jednego pomiaru: odjęcie referencji i rzut na kierunek leja
-function towardSink(p, refF, node, cfg) {
-    var r = refAt(refF, p.ts);
-    if (r == null) {
-        return {"ok": false, "d": null};
-    }
-    var dx = p.dx - r.dx;
-    var dy = p.dy - r.dy;
     var a = Math.toRadians(node.alpha_deg);
-    var d = dx * Math.cos(a) + dy * Math.sin(a);
-    var m = Math.sqrt(dx * dx + dy * dy);
+    var d = p.dx * Math.cos(a) + p.dy * Math.sin(a);
     return {"ok": d > cfg.angle_threshold_deg && d > cfg.direction_ratio * m, "d": d};
 }
 
-// Poziom 1: ostatnie confirm_count pomiarów węzła w stronę leja
-function evaluateNode(nodeF, refF, node, cfg, k) {
-    var result = {"caution": false, "d": null};
-    if (nodeF.size() == 0) {
-        return result;
-    }
-    result.d = towardSink(nodeF[nodeF.size() - 1], refF, node, cfg).d;
-    if (nodeF.size() < k) {
-        return result;
-    }
-    var all = true;
-    for (var i = nodeF.size() - k; i < nodeF.size(); i = i + 1) {
-        if (!towardSink(nodeF[i], refF, node, cfg).ok) {
-            all = false;
+// Poziom 1 z histerezą: włącza się po k kolejnych pomiarach z przechyłem powyżej progu, trzyma się,
+// dopóki przechył ≥ hysteresis_ratio · próg. Stan liczony od początku okna.
+function evaluateNode(series, node, cfg, k) {
+    var holdLevel = cfg.hysteresis_ratio * cfg.angle_threshold_deg;
+    var active = false;
+    var run = 0;
+    var d = null;
+    foreach (p : series) {
+        var t = tilt(p, node, cfg);
+        if (t.ok) {
+            run = run + 1;
+        } else {
+            run = 0;
         }
+        if (!active) {
+            active = run >= k;
+        } else if (t.d < holdLevel) {
+            active = false;
+        }
+        d = t.d;
     }
-    result.caution = all;
-    return result;
+    return {"caution": active, "d": d};
 }
 
-function hasBaseline(node) {
-    return node != null && node.baseline_x != null && node.baseline_y != null;
+var cfg = asMap(alert_config);
+var bl = asMap(baselines);
+var node = cfg.nodes.n1;
+
+if (n1_active == false) {
+    return {"level_n1": -1, "site_level": 0, "fault": 1};
+}
+var base = bl.n1;
+if (base == null || base.since != node.baseline_since) {
+    return {"level_n1": 0, "site_level": 0, "fault": 0, "normalized": 0};
 }
 
-var cfg = alert_config;
-if (cfg instanceof String) {
-    cfg = JSON.parse(cfg);
+var series = filtered(pairs(n1_x, n1_y, node.baseline_since), base, toInt(cfg.median_window), cfg.ewma_alpha);
+var r = evaluateNode(series, node, cfg, toInt(cfg.confirm_count));
+var level = r.caution ? 1 : 0;
+var out = {"level_n1": level, "site_level": level, "fault": 0, "normalized": 1};
+if (r.d != null) {
+    out.d_n1 = r.d;
 }
-var window = toInt(cfg.median_window);
-var k = toInt(cfg.confirm_count);
-var alpha = cfg.ewma_alpha;
-
-var faultN1 = n1_active == false;
-var faultN2 = n2_active == false;
-var faultRef = ref_active == false;
-var faults = 0;
-if (faultN1) { faults = faults + 1; }
-if (faultN2) { faults = faults + 1; }
-if (faultRef) { faults = faults + 1; }
-
-// Bez referencji nie da się odjąć zmian wspólnych dla całego terenu
-if (faultRef) {
-    return {"level_n1": -1, "level_n2": -1, "level_ref": -1, "site_level": 0, "fault": faults};
-}
-
-var out = {"level_ref": 0, "fault": faults};
-var refF = [];
-if (hasBaseline(cfg.nodes.ref)) {
-    refF = filtered(pairs(ref_x, ref_y), cfg.nodes.ref, window, alpha);
-}
-
-var n1 = {"caution": false, "d": null};
-var n2 = {"caution": false, "d": null};
-if (refF.size() > 0 && !faultN1 && hasBaseline(cfg.nodes.n1)) {
-    n1 = evaluateNode(filtered(pairs(n1_x, n1_y), cfg.nodes.n1, window, alpha), refF, cfg.nodes.n1, cfg, k);
-}
-if (refF.size() > 0 && !faultN2 && hasBaseline(cfg.nodes.n2)) {
-    n2 = evaluateNode(filtered(pairs(n2_x, n2_y), cfg.nodes.n2, window, alpha), refF, cfg.nodes.n2, cfg, k);
-}
-if (n1.d != null) { out.d_n1 = n1.d; }
-if (n2.d != null) { out.d_n2 = n2.d; }
-
-var level1 = faultN1 ? -1 : (n1.caution ? 1 : 0);
-var level2 = faultN2 ? -1 : (n2.caution ? 1 : 0);
-
-// Poziom 2: oba węzły pomiarowe na poziomie 1, a referencja spokojna (jej własna zmiana < próg)
-if (level1 == 1 && level2 == 1) {
-    var last = refF[refF.size() - 1];
-    if (Math.sqrt(last.dx * last.dx + last.dy * last.dy) < cfg.angle_threshold_deg) {
-        level1 = 2;
-        level2 = 2;
-    }
-}
-
-out.level_n1 = level1;
-out.level_n2 = level2;
-var site = 0;
-if (level1 > site) { site = level1; }
-if (level2 > site) { site = level2; }
-out.site_level = site;
 return out;

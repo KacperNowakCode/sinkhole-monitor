@@ -19,6 +19,23 @@ def baseline(values: ArrayLike, n: int) -> float:
     return float(np.median(arr[:n]))
 
 
+def wrap180(values: ArrayLike) -> NDArray[np.float64]:
+    """Różnica kątów sprowadzona do (−180°, 180°]: przejście 179° → −179° to zmiana o 2°, nie o 358°."""
+    r = np.fmod(np.asarray(values, dtype=float), 360.0)
+    r[r > 180.0] -= 360.0
+    r[r <= -180.0] += 360.0
+    return r
+
+
+def angle_baseline(values: ArrayLike, n: int) -> float:
+    """Baza θ₀ kąta: mediana z pierwszych n pomiarów liczona względem pierwszego pomiaru,
+    żeby kąty krążące wokół ±180° (np. 179.9° i −179.9°) nie dawały bazy bliskiej 0°."""
+    arr = np.asarray(values, dtype=float)
+    if arr.size == 0:
+        raise ValueError(f"need at least {n} values for baseline, got 0")
+    return float(arr[0] + baseline(wrap180(arr - arr[0]), n))
+
+
 def rolling_median(values: ArrayLike, window: int) -> NDArray[np.float64]:
     """Przyczynowa mediana krocząca; na początku serii okno jest krótsze."""
     arr = np.asarray(values, dtype=float)

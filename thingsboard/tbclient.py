@@ -7,10 +7,13 @@ from __future__ import annotations
 
 import json
 import os
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from typing import Any
+
+RATE_LIMIT_RETRIES = 6  # przerwy 2, 4, 8, 16, 32, 64 s
 
 
 class TbError(RuntimeError):
@@ -45,17 +48,24 @@ class ThingsBoard:
                 "Content-Type": "application/json",
             },
         )
-        try:
-            with urllib.request.urlopen(req, timeout=60) as resp:
-                raw = resp.read()
-        except urllib.error.HTTPError as e:
-            raw = e.read().decode("utf-8", "replace")
+        # Plan ThingsBoard ogranicza liczbę zapytań REST (HTTP 429); wtedy ponawiamy z rosnącą przerwą
+        for attempt in range(RATE_LIMIT_RETRIES + 1):
             try:
-                message = json.loads(raw).get("message", raw)
-            except ValueError:
-                message = raw
-            raise TbError(e.code, message[:500]) from None
-        return json.loads(raw) if raw else None
+                with urllib.request.urlopen(req, timeout=60) as resp:
+                    raw = resp.read()
+                return json.loads(raw) if raw else None
+            except urllib.error.HTTPError as e:
+                if e.code == 429 and attempt < RATE_LIMIT_RETRIES:
+                    retry_after = e.headers.get("Retry-After")
+                    time.sleep(float(retry_after) if retry_after else 2.0 * 2**attempt)
+                    continue
+                raw_error = e.read().decode("utf-8", "replace")
+                try:
+                    message = json.loads(raw_error).get("message", raw_error)
+                except ValueError:
+                    message = raw_error
+                raise TbError(e.code, message[:500]) from None
+        raise AssertionError("unreachable")
 
     def get(self, path: str, **query: Any) -> Any:
         return self.request("GET", path, query=query or None)

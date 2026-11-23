@@ -18,6 +18,7 @@ class AlertConfig:
     angle_threshold_deg: float
     confirm_count: int
     direction_ratio: float
+    hysteresis_ratio: float
     interval_s: int
     fault_missed_intervals: int
 
@@ -34,6 +35,8 @@ class AlertConfig:
             raise ValueError("confirm_count must be >= 1")
         if not 0 < self.direction_ratio <= 1:
             raise ValueError("direction_ratio must be in (0, 1]")
+        if not 0 < self.hysteresis_ratio <= 1:
+            raise ValueError("hysteresis_ratio must be in (0, 1]")
         if self.interval_s <= 0:
             raise ValueError("interval_s must be > 0")
         if self.fault_missed_intervals < 1:

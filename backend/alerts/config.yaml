@@ -19,6 +19,9 @@ confirm_count: 3
 # Minimalny udział składowej w stronę leja w całym ruchu: d/m > direction_ratio
 direction_ratio: 0.7
 
+# Histereza: poziom 1 gaśnie, gdy zmiana w stronę leja spadnie poniżej hysteresis_ratio · próg
+hysteresis_ratio: 0.7
+
 # Interwał pomiarowy węzłów [s]
 interval_s: 300
 

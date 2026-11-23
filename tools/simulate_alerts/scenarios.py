@@ -161,6 +161,35 @@ def build_scenarios(config: AlertConfig, hours: float = 24.0, seed: int = 1) -> 
         )
     )
 
+    # Histereza: przechył do 0.8° (6 h), potem cofanie 0.1°/h i zatrzymanie na 0.4° albo 0.2°
+    b = builder()
+    b.toward_sink("n1", start_h=2, rate_deg_h=0.2)
+    b.toward_sink("n1", start_h=6, rate_deg_h=-0.3)
+    b.toward_sink("n1", start_h=10, rate_deg_h=0.1)
+    scenarios.append(
+        Scenario(
+            "hover",
+            "n1 ku lejowi do 0.8°, potem cofa się i zostaje na 0.4° (między 70% progu a progiem)",
+            b.measurements(),
+            Expectation({"n1": 1, "n2": 0, "ref": 0}, reach={"n1": (1, 5.5)},
+                        final={"n1": AlertLevel.CAUTION}),
+        )
+    )
+
+    b = builder()
+    b.toward_sink("n1", start_h=2, rate_deg_h=0.2)
+    b.toward_sink("n1", start_h=6, rate_deg_h=-0.3)
+    b.toward_sink("n1", start_h=12, rate_deg_h=0.1)
+    scenarios.append(
+        Scenario(
+            "recover",
+            "n1 ku lejowi do 0.8°, potem cofa się do 0.2° (poniżej 70% progu)",
+            b.measurements(),
+            Expectation({"n1": 1, "n2": 0, "ref": 0}, reach={"n1": (1, 5.5)},
+                        final={"n1": AlertLevel.NORMAL}),
+        )
+    )
+
     b = builder()
     for nid in ("n1", "n2", "ref"):
         b.ramp(nid, start_h=2, rate_deg_h=0.1, direction_deg=0.0)

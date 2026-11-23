@@ -1,5 +1,5 @@
 import pytest
-from helpers import BASELINE_N, NODES, NOW, calm, series, step, toward
+from helpers import BASELINE_N, INTERVAL_S, NODES, NOW, T0, calm, series, step, toward
 
 from backend.alerts import AlertConfig, AlertLevel, evaluate, load_config
 
@@ -94,3 +94,47 @@ def test_fault_does_not_block_caution_on_other_node(config: AlertConfig) -> None
 def test_missing_reference_makes_all_nodes_fault(config: AlertConfig) -> None:
     levels = run(config, series("n1", *toward("n1", 1.5)), series("n2"))
     assert levels == {"n1": F, "n2": F, "ref": F}
+
+
+# Histereza: poziom 1 gaśnie dopiero poniżej 70% progu (0.35° przy progu 0.5°)
+def _profile(*segments: tuple[int, float]) -> list[float]:
+    """Zmiana kąta odcinkami (liczba pomiarów, wartość) plus szum."""
+    values = [v for count, v in segments for _ in range(count)]
+    return [v + n for v, n in zip(values, calm(len(values)))]
+
+
+def _run_profile(config: AlertConfig, dx: list[float]) -> dict[str, AlertLevel]:
+    n = len(dx)
+    measurements = [
+        *series("n1", dx, calm(n, phase=2)),
+        *series("n2", calm(n), calm(n, phase=2)),
+        *series("ref", calm(n), calm(n, phase=2)),
+    ]
+    return evaluate(measurements, NODES, config, now=T0 + (n - 1) * INTERVAL_S)
+
+
+@pytest.mark.parametrize(
+    ("after", "expected"),
+    [
+        pytest.param(0.42, C, id="holds-above-70pct"),
+        pytest.param(0.20, N, id="clears-below-70pct"),
+    ],
+)
+def test_hysteresis_after_tilt(config: AlertConfig, after: float, expected: AlertLevel) -> None:
+    dx = _profile((BASELINE_N, 0.0), (10, 1.5), (20, after))
+    assert _run_profile(config, dx)["n1"] is expected
+
+
+def test_hysteresis_does_not_raise_below_threshold(config: AlertConfig) -> None:
+    dx = _profile((BASELINE_N, 0.0), (30, 0.42))
+    assert _run_profile(config, dx)["n1"] is N
+
+
+def test_angle_near_180_is_not_a_tilt(config: AlertConfig) -> None:
+    # Oś θx krąży wokół ±180° (179.99°, −179.99°), potem węzeł przechyla się o 0.2° (poniżej progu).
+    # Mediana surowych wartości dałaby bazę 0° i zmianę 179.8°, czyli fałszywy alarm
+    dx = [179.99 if i % 2 else -179.99 for i in range(BASELINE_N)] + [179.8] * 10
+    n = len(dx)
+    measurements = [*series("n1", dx, calm(n)), *series("n2", calm(n), calm(n)), *series("ref", calm(n), calm(n))]
+    levels = evaluate(measurements, NODES, config, now=T0 + (n - 1) * INTERVAL_S)
+    assert levels == {"n1": N, "n2": N, "ref": N}
