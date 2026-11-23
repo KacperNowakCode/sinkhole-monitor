@@ -22,6 +22,16 @@ def test_rolling_median_is_causal_with_short_start_window() -> None:
     np.testing.assert_allclose(rolling_median([1.0, 3.0, 5.0], window=5), [1.0, 2.0, 3.0])
 
 
+def test_rolling_median_matches_naive_window() -> None:
+    values = np.random.default_rng(0).normal(size=50)
+    expected = [np.median(values[max(0, i - 4) : i + 1]) for i in range(values.size)]
+    np.testing.assert_allclose(rolling_median(values, window=5), expected)
+
+
+def test_rolling_median_shorter_than_window() -> None:
+    np.testing.assert_allclose(rolling_median([2.0, 4.0], window=5), [2.0, 3.0])
+
+
 def test_ewma() -> None:
     np.testing.assert_allclose(ewma([0.0, 1.0, 1.0], alpha=0.5), [0.0, 0.5, 0.75])
 
