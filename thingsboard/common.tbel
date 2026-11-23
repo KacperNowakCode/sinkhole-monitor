@@ -1,0 +1,83 @@
+// Funkcje wspólne skryptów pól obliczeniowych. TBEL nie ma importów, więc narzędzia (configure.py,
+// check_parity.py) doklejają ten plik na początek site_level.tbel i baseline.tbel.
+//
+// Pułapki TBEL: dzielenie liczb całkowitych daje double, a indeks listy musi być int, dlatego liczby
+// całkowite z JSON przechodzą przez toInt(), a środek listy liczony jest pętlą. Listy `values`
+// z argumentów TS_ROLLING można tylko czytać bezpośrednio, nie przypisywać do zmiennych.
+
+function toInt(v) {
+    var n = 0;
+    while (n < v) {
+        n = n + 1;
+    }
+    return n;
+}
+
+// Atrybut JSON przychodzi jako mapa, a wartość domyślna argumentu jako tekst
+function asMap(v) {
+    if (v instanceof String) {
+        return JSON.parse(v);
+    }
+    return v;
+}
+
+function median(vals) {
+    var s = [];
+    foreach (v : vals) {
+        s.add(v);
+    }
+    for (var a = 1; a < s.size(); a = a + 1) {
+        var key = s[a];
+        var b = a - 1;
+        while (b >= 0 && s[b] > key) {
+            s[b + 1] = s[b];
+            b = b - 1;
+        }
+        s[b + 1] = key;
+    }
+    var n = s.size();
+    var h = 0;
+    while (h + h + 1 < n) {
+        h = h + 1;
+    }
+    if (n % 2 == 1) {
+        return s[h];
+    }
+    return (s[h - 1] + s[h]) / 2.0;
+}
+
+// Różnica kątów sprowadzona do (−180°, 180°], żeby przejście 179° → −179° było zmianą o 2°, a nie o 358°
+function wrap180(a) {
+    var r = a % 360.0;
+    if (r > 180.0) {
+        r = r - 360.0;
+    }
+    if (r <= -180.0) {
+        r = r + 360.0;
+    }
+    return r;
+}
+
+// Pary (ts, θx, θy) od chwili `since` (ms; null = bez ograniczenia). Obie osie przychodzą w jednym
+// pomiarze, więc mają ten sam ts
+function pairs(rx, ry, since) {
+    var out = [];
+    var i = 0;
+    var j = 0;
+    while (i < rx.values.size() && j < ry.values.size()) {
+        var tx = rx.values[i].ts;
+        var ty = ry.values[j].ts;
+        if (tx == ty) {
+            if (since == null || tx >= since) {
+                out.add({"ts": tx, "x": rx.values[i].value, "y": ry.values[j].value});
+            }
+            i = i + 1;
+            j = j + 1;
+        } else if (tx < ty) {
+            i = i + 1;
+        } else {
+            j = j + 1;
+        }
+    }
+    return out;
+}
