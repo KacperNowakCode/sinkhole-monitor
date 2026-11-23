@@ -1,174 +1,141 @@
 # Logika alarmów w ThingsBoard
 
-Port `backend/alerts` (kroki 2–6 potoku, poziomy 0–2 i FAULT) jako **pole obliczeniowe** (calculated
-field) ThingsBoard 4.4. Instancja: ThingsBoard Cloud EU, wersja 4.4.1 PE.
+Prototyp ma **jeden czujnik**: LoPy z akcelerometrem → LoPy-odbiornik → Raspberry Pi → ThingsBoard
+(urządzenie „Wezel 1”). Logika z `backend/alerts` (normalizacja, filtry, potwierdzenie, histereza,
+FAULT) działa w ThingsBoard 4.4 jako **pola obliczeniowe** i **reguły alarmów**. Bez czujnika
+referencyjnego nie ma odejmowania zmian wspólnych dla terenu ani poziomu 2.
+Instancja: ThingsBoard Cloud EU, wersja 4.4.1 PE.
+
+## Od włączenia sprzętu
+
+1. **Normalizacja.** Czujnik wysyła `pitch` i `roll`. Pole „Normalizacja węzłów” bierze 10 pierwszych
+   pomiarów od chwili `baseline_since` i zapisuje ich medianę jako położenie wyjściowe (atrybut
+   `baselines`). Przy obecnym interwale (~14 s) trwa to około 2.5 minuty; w tym czasie poziom = 0.
+2. **Wykrywanie.** Pole „Poziom alarmu zapadliska” przy każdym pomiarze liczy zmianę nachylenia od
+   położenia wyjściowego, odfiltrowuje szum i pojedyncze skoki (mediana 5, EWMA). Przechył w dowolnym
+   kierunku powyżej 0.5° przez 3 kolejne pomiary daje poziom 1; trzyma się, dopóki zmiana nie spadnie
+   poniżej 70% progu (histereza).
+3. **Alarmy** (pod dzwonkiem w ThingsBoard, przez domyślne reguły powiadomień tenanta):
+   - **„Przechył czujnika”** (WARNING): poziom 1, gaśnie przy powrocie do 0;
+   - **„Brak danych z czujnika”** (MINOR): czujnik nie nadaje dłużej niż `inactivityTimeout` (15 min).
+
+**Po przestawieniu czujnika:** `python -m thingsboard.configure --site prod --renormalize` — położenie
+wyjściowe liczy się od nowa z 10 pierwszych pomiarów od tej chwili.
+
+```
+pitch, roll ──▶ „Normalizacja węzłów” ──▶ baselines
+           └──▶ „Poziom alarmu zapadliska” ◀──┘ ──▶ site_level ──▶ alarm „Przechył czujnika”
+active ─────────────────────────────────────────────────────────▶ alarm „Brak danych z czujnika”
+```
+
+## Pliki i polecenia
 
 | Plik | Co |
 | --- | --- |
-| `site_level.tbel` | skrypt TBEL pola obliczeniowego, odpowiednik `evaluate` |
-| `check_parity.py` | porównuje skrypt z Pythonem na scenariuszach symulatora, bez zmian w ThingsBoard |
-| `configure.py` | zakłada asset, relacje, atrybuty, pole obliczeniowe i reguły alarmów (idempotentny) |
-| `replay.py` | odtwarza scenariusze jako telemetrię środowiska testowego i porównuje z Pythonem |
-| `tbclient.py` | minimalny klient REST (adres i klucz ze zmiennych środowiskowych) |
-
-Wszystkie narzędzia czytają `THINGSBOARD_URL` i `THINGSBOARD_API_KEY` ze zmiennych środowiskowych.
-
-## Jak to działa
-
-Jedno pole obliczeniowe typu SCRIPT na assecie „Zapadlisko” widzi wszystkie trzy węzły naraz, tak jak
-`evaluate`. Przelicza się przy każdym nowym pomiarze dowolnego węzła i przy zmianie `active`.
-
-### Argumenty (10)
-
-| Argument | Typ | Źródło |
-| --- | --- | --- |
-| `n1_x`, `n1_y` | TS_ROLLING, ostatnie 40 | Wezel 1: `pitch`, `roll` (**mapowanie tymczasowe**) |
-| `n2_x`, `n2_y` | TS_ROLLING, ostatnie 40 | Wezel 2: `pitch`, `roll` |
-| `ref_x`, `ref_y` | TS_ROLLING, ostatnie 40 | Wezel 3 (referencja): `pitch`, `roll` |
-| `n1_active`, `n2_active`, `ref_active` | ATTRIBUTE (serwerowy) | `active` każdego węzła, domyślnie `true` |
-| `alert_config` | ATTRIBUTE (serwerowy, JSON) | asset „Zapadlisko” |
-
-Mapowanie osi (która telemetria to θx, a która θy) jest zapisane w argumentach pola, a nie w skrypcie.
-Zmiana mapowania nie wymaga więc zmiany skryptu.
-
-### `alert_config` (atrybut serwerowy assetu)
-
-```json
-{
-  "median_window": 5, "ewma_alpha": 0.3, "angle_threshold_deg": 0.5,
-  "confirm_count": 3, "direction_ratio": 0.7,
-  "mapping_status": "tymczasowe: pitch→θx, roll→θy, ref = Wezel 3",
-  "nodes": {
-    "n1":  {"alpha_deg": 0.0, "baseline_x": null, "baseline_y": null},
-    "n2":  {"alpha_deg": 0.0, "baseline_x": null, "baseline_y": null},
-    "ref": {"alpha_deg": 0.0, "baseline_x": null, "baseline_y": null}
-  }
-}
-```
-
-Parametry odpowiadają `backend/alerts/config.yaml`. `baseline_x/y` to baza θ₀. Ustawia się ją raz,
-po montażu, z pierwszych spokojnych pomiarów. Węzeł bez bazy ma poziom 0, tak jak w Pythonie przed
-zebraniem N pomiarów.
-
-### Wynik (telemetria assetu)
-
-| Klucz | Znaczenie |
-| --- | --- |
-| `level_n1`, `level_n2`, `level_ref` | −1 = FAULT, 0–2 = poziom alarmu |
-| `site_level` | 0–2, najwyższy poziom na assecie |
-| `fault` | liczba węzłów w FAULT |
-| `d_n1`, `d_n2` | zmiana w stronę leja po filtrach i odjęciu referencji [°] |
-
-FAULT wynika z atrybutu `active`, który ThingsBoard ustawia na `false` po czasie `inactivityTimeout`
-(atrybut serwerowy węzła, ustawiany na 3 interwały pomiaru). Brak danych z referencji oznacza FAULT na
-wszystkich węzłach.
-
-### Różnice względem Pythona
-
-- **EWMA** liczona jest od początku okna 40 pomiarów, a nie od początku historii. Wpływ na wynik przy
-  α = 0.3 to rzędu 1e-6 (0.7^~35).
-- **Baza θ₀** pochodzi z atrybutu, a nie z pierwszych N pomiarów w historii.
-
-`check_parity.py` sprawdza, że te różnice nie zmieniają poziomów. Wynik dla 10 scenariuszy po 14 h, przy
-porównaniu każdego pomiaru: 1580 chwil, **0 różnic**. Celowo zepsuty warunek d/m daje 27 różnic na
-scenariuszu `diagonal`, więc porównanie wykrywa błędy.
-
-## Sprawdzenie zgodności
+| `common.tbel` | funkcje wspólne skryptów (mediana, kąty przez zero, łączenie osi) |
+| `baseline.tbel` | pole „Normalizacja węzłów” |
+| `site_level.tbel` | pole „Poziom alarmu zapadliska” (odpowiednik `evaluate` dla jednego czujnika) |
+| `configure.py` | zakłada asset, relację, atrybuty, pola i reguły alarmów (idempotentny, `--dry-run`) |
+| `check_parity.py` | porównuje skrypty z Pythonem przez `testScript`, nic nie zapisuje |
+| `replay.py` | test end-to-end: scenariusze symulatora jako telemetria czujnika testowego |
+| `tbclient.py` | minimalny klient REST, ponawia zapytania po HTTP 429 |
 
 ```bash
 export THINGSBOARD_URL=https://eu.thingsboard.cloud THINGSBOARD_API_KEY=<klucz>
-python -m thingsboard.check_parity                     # wszystkie scenariusze, co 3. pomiar
-python -m thingsboard.check_parity --scenario both-tilt --stride 1
+python -m thingsboard.configure --site prod --dry-run   # pokaż, co zostanie zapisane
+python -m thingsboard.configure --site prod             # wdrożenie / aktualizacja
+python -m thingsboard.configure --site prod --renormalize
+python -m thingsboard.check_parity                      # TBEL == Python
+python -m thingsboard.replay                            # test na „Zapadlisko TEST”
+python -m thingsboard.replay --fault-test
 ```
 
-Skrypt korzysta z `/api/calculatedField/testScript` (wymaga konta TENANT_ADMIN). Ten endpoint wykonuje
-TBEL na serwerze i niczego nie zapisuje.
+TBEL nie ma importów, więc narzędzia doklejają `common.tbel` na początek każdego skryptu.
+Plan ogranicza liczbę zapytań REST (HTTP 429): `check_parity` i `replay` uruchamiać po kolei.
 
-## Konfiguracja w ThingsBoard
+## Konfiguracja
 
-```bash
-python -m thingsboard.configure --site test --dry-run   # pokaż, co zostanie zapisane
-python -m thingsboard.configure --site test             # środowisko testowe
-python -m thingsboard.configure --site prod             # prawdziwe węzły Wezel 1–3
+Oba pola mają argumenty `n1_x`, `n1_y` (TS_ROLLING `pitch`, `roll`; ostatnie 288 pomiarów z 30 dni),
+`alert_config` i `baselines` (atrybuty serwerowe assetu). Pole poziomów ma też `n1_active`.
+
+`alert_config` (parametry z `backend/alerts/config.yaml`; `configure.py` zachowuje `baseline_since`):
+
+```json
+{
+  "baseline_n": 10, "median_window": 5, "ewma_alpha": 0.3, "angle_threshold_deg": 0.5,
+  "confirm_count": 3, "direction_ratio": 0.7, "hysteresis_ratio": 0.7,
+  "axes": "θx = pitch, θy = roll",
+  "nodes": {"n1": {"alpha_deg": null, "baseline_since": 1795384515000}}
+}
 ```
 
-Skrypt zakłada na assecie zapadliska:
-- pole obliczeniowe **„Poziom alarmu zapadliska”** (SCRIPT, `site_level.tbel`). Wynik zapisuje z
-  `processCfs`, żeby uruchamiał reguły alarmów;
-- regułę alarmu **„Ruch w stronę leja”**: WARNING przy `site_level ≥ 1`, MAJOR przy `site_level = 2`,
-  gaśnie przy `site_level < 1`;
-- regułę alarmu **„Brak danych z węzła”**: MINOR, gdy którykolwiek węzeł ma `active = false`, gaśnie,
-  gdy wszystkie są aktywne. Reguła czyta `active` bezpośrednio, a nie `fault` z pola poziomów (patrz niżej).
+`alpha_deg: null` oznacza alarm przy przechyle w dowolnym kierunku. Liczba (kąt od osi θx do kierunku
+ku lejowi) przełącza na alarm tylko dla ruchu w stronę leja.
 
-**Ważne:** ThingsBoard nie uruchamia pola obliczeniowego, gdy argument TS_ROLLING nie ma żadnej
-wartości w oknie czasu („Required arguments are missing”). Dlatego:
-- okno argumentów to 30 dni, żeby węzeł milczący przez kilka dni nie blokował obliczeń dla pozostałych;
-- alarm „Brak danych z węzła” nie zależy od pola poziomów, bo to pole nie liczy się właśnie wtedy, gdy
-  węzły milczą;
-- pole poziomów zacznie działać dopiero, gdy **wszystkie trzy** węzły wyślą `pitch`/`roll`.
+Wynik pola poziomów (telemetria assetu): `level_n1` (−1 = FAULT, 0, 1), `site_level` (0–1), `fault`
+(0/1), `normalized` (0 w trakcie normalizacji), `d_n1` (przechył po filtrach [°]).
 
-Na prawdziwych węzłach zapisuje tylko `inactivityTimeout` (3 interwały). Profili, telemetrii ani
-atrybutu `level` nie zmienia. Istniejące bazy θ₀ i `alpha_deg` w `alert_config` są zachowywane.
+## Ograniczenia
 
-**Środowisko testowe** ma węzły jako assety „TEST Wezel 1–3” (typ „Wezel TEST”), a nie urządzenia,
-bo plan ThingsBoard ma limit 5 urządzeń i wszystkie są zajęte. Pole obliczeniowe czyta telemetrię
-assetów tak samo jak urządzeń. Assety nie mają stanu aktywności, więc `active` ustawia się ręcznie, co
-pozwala testować FAULT.
+- **Brak kompensacji temperatury.** Bez czujnika referencyjnego dobowe zmiany temperatury przechodzą
+  wprost na kąt (MPU-9250: do ok. 0.09°/°C). W symulatorze cykl ±8 °C daje fałszywy alarm przez kilka
+  godzin (`temperature`). Obecny firmware nie wysyła temperatury, więc kompensacja nie jest możliwa;
+  pozostaje dobór progu na prawdziwych danych.
+- **Pole liczy się tylko, gdy w oknie 30 dni są jakieś `pitch`/`roll`** („Required arguments are
+  missing”). Alarm „Brak danych z czujnika” od tego nie zależy.
+- **Okno 288 pomiarów** (~70 min przy interwale ~14 s): histereza „pamięta” wejście w alarm tylko
+  w obrębie okna. Normalizacja liczona jest z okna: jeśli pole powstanie po więcej niż 288 pomiarach od
+  `baseline_since`, bazą będą najstarsze pomiary w oknie.
+- **Kąty przez zero:** zmiany i baza liczone w (−180°, 180°], więc `roll` przy ±180° nie daje skoków o 360°.
+- **`inactivityTimeout` = 15 min** (3 × 300 s z `config.yaml`). Przy interwale ~14 s można go skrócić
+  (`configure --inactivity-s`), ale firmware gubi część pakietów, więc zbyt krótki da fałszywe FAULT.
 
-**Powiadomienia:** domyślne reguły tenanta „New alarm” i „Alarm update” wysyłają każdy alarm do
-dzwonka w ThingsBoard (administratorzy tenanta). Dla prawdziwego assetu trzeba dodać e-mail.
+## Weryfikacja (22.11.2026)
 
-## Test na środowisku testowym
+- **TBEL == Python** (`check_parity`, jeden czujnik): normalizacja (baza po dokładnie 10 pomiarach,
+  ponowna normalizacja) i dane czujnika z 12 scenariuszy po 14 h: **0 różnic**. Celowo zepsuty „dowolny
+  kierunek” daje 24 różnice na `sideways`, więc porównanie wykrywa błędy.
+- **End-to-end w ThingsBoard** (`replay`, asset „Zapadlisko TEST”): bazę liczy ThingsBoard, zgodnie
+  z Pythonem; poziomy zgodne w punktach kontrolnych co 30 min; alarm „Przechył czujnika” przy przechyle,
+  test FAULT przechodzi. Sprawdzone scenariusze: `slow-tilt`, `calm`, `both-tilt` (0 różnic); pełny
+  przebieg wszystkich scenariuszy przerwało zamknięcie sesji.
+- Wcześniejsza wersja dla trzech węzłów (referencja, poziom 2) przeszła te same testy; jest w historii
+  gita, a w Pythonie (`backend/alerts`) nadal działa obok trybu jednego czujnika.
 
-```bash
-python -m thingsboard.replay                 # wszystkie scenariusze poza dropout, paczki co 30 min
-python -m thingsboard.replay --fault-test    # FAULT i alarm „Brak danych z węzła”
-```
+Środowisko testowe ma czujnik jako asset „TEST Wezel 1”, a nie urządzenie, bo plan ma limit 5 urządzeń
+i wszystkie są zajęte. `active` ustawia się ręcznie.
 
-`replay.py` przed każdym scenariuszem czyści telemetrię węzłów testowych i zapisuje pole obliczeniowe
-ponownie, żeby wyzerować jego stan. Wynik pola ma znacznik czasu obliczenia, a nie pomiaru, dlatego
-narzędzie czeka, aż wynik przestanie się zmieniać.
-
-**Wyniki (22.11.2026):**
-- 9 scenariuszy po 14 h (bez `dropout`), 252 punkty kontrolne: **0 różnic** względem Pythona;
-- alarm „Ruch w stronę leja”: WARNING w `slow-tilt`, MAJOR w `both-tilt`, fałszywy WARNING w
-  `temperature-uneven` (brak kompensacji temperatury), brak w pozostałych;
-- `--fault-test`: FAULT n2, FAULT wszystkich przy braku referencji i powrót do normy; alarm
-  „Brak danych z węzła” podniesiony i wygaszony.
-
-W `temperature-uneven` alarm raz zgasł i zapalił się ponownie wewnątrz jednej paczki: dane n1 doszły
-przed danymi referencji, więc wspólny dryf nie został chwilowo odjęty. Przy prawdziwych węzłach
-opóźnienie to najwyżej jeden interwał, ale ten sam mechanizm może w pobliżu progu powodować miganie
-alarmu. To argument za histerezą (gaśnięcie poniżej 70% progu).
-
-## TBEL: pułapki znalezione przy porcie
+## TBEL: pułapki
 
 - Przykład w dokumentacji `testScript` nie działa w 4.4.1: okno `TS_ROLLING` nie przyjmuje `limit`, a
   argumenty pojedyncze trafiają do skryptu jako zwykła wartość (`humidity`, a nie `humidity.value`).
-- Dzielenie liczb całkowitych daje double, a indeks listy musi być int. Stąd `toInt()` i liczenie środka
-  listy pętlą.
-- Listy `values` z argumentów TS_ROLLING można tylko czytać bezpośrednio (`rx.values[i]`). Przypisanie
+- Dzielenie liczb całkowitych daje double, a indeks listy musi być int: stąd `toInt()` i środek listy
+  liczony pętlą.
+- Listy `values` z argumentów TS_ROLLING można tylko czytać bezpośrednio (`rx.values[i]`); przypisanie
   do zmiennej kończy się błędem „Unsupported value type”.
-- Atrybut JSON przychodzi jako mapa. Skrypt obsługuje też postać tekstową (`JSON.parse`).
-- Reguły alarmów (typ ALARM) zapisuje się przez `/api/calculatedField` albo `/api/alarm/rule`, ale
-  listuje tylko przez `/api/alarm/rules/{entityType}/{entityId}`. Nie ma ich na liście pól obliczeniowych.
+- Atrybut JSON przychodzi jako mapa, a wartość domyślna argumentu jako tekst (`asMap()`).
+- Reguły alarmów (typ ALARM) listuje się przez `/api/alarm/rules/{entityType}/{entityId}`; nie ma ich
+  na liście pól obliczeniowych.
 
-## Stan prawdziwego assetu „Zapadlisko” (22.11.2026)
+## Pierwsze uruchomienie z prawdziwym czujnikiem (23.11.2026)
 
-Skonfigurowany przez `configure --site prod`: relacje do Wezel 1–3, `alert_config` (bazy θ₀ puste),
-`inactivityTimeout` = 15 min na węzłach (wcześniej nieustawiony, czyli domyślny), pole poziomów i obie
-reguły alarmów. Atrybuty `level` węzłów, ich profile i telemetria są nietknięte.
+- Od 17:59 Wezel 1 nadaje co ~14 s; alarm „Brak danych z czujnika” zgasł sam.
+- Normalizacja z pomiarów 17:59–18:02 (pitch −4.06°, roll −87.61°). O 18:07 czujnik został przestawiony
+  (roll −87.6° → +148°) i o 18:08 pojawił się alarm „Przechył czujnika”: system zadziałał poprawnie, choć
+  przyczyną był montaż, a nie grunt.
+- O 18:34 ponowna normalizacja (`--renormalize`) na nowym położeniu: pitch −5.10°, roll 147.95°;
+  poziom 0, alarm wygaszony.
+- Szum w spoczynku: pitch ~0.25°, roll ~0.15° (odchylenie std), czyli wyraźnie poniżej progu 0.5°.
+- Po montażu `pitch` przez ~20 min powoli dryfował (−6.3° → −5.2°, coraz wolniej): układanie się
+  czujnika albo nagrzewanie. Normalizację po przestawieniu najlepiej robić, gdy czujnik się ustabilizuje.
 
-- Aktywny alarm **„Brak danych z węzła”**: zgodnie z rzeczywistością, węzły nie nadają od 17.11.
-- Pole poziomów czeka na dane: Wezel 2 i 3 nigdy nie wysłały `pitch`/`roll`.
+## Stan prawdziwego assetu „Zapadlisko” (23.11.2026, 18:38)
 
-Wycofanie: usunąć asset „Zapadlisko” (razem z nim znikają relacje, pole obliczeniowe i reguły alarmów)
-oraz atrybut `inactivityTimeout` z Wezel 1–3.
+- Podpięte tylko urządzenie **Wezel 1**; Wezel 2 i 3 odpięte (bez sprzętu), ich `inactivityTimeout`
+  usunięty, same urządzenia i atrybut `level` nietknięte.
+- Normalizacja od 23.11.2026 18:34:09, położenie wyjściowe pitch −5.10°, roll 147.95°.
+- Pola: „Normalizacja węzłów”, „Poziom alarmu zapadliska”; reguły: „Przechył czujnika”, „Brak danych
+  z czujnika”. Brak aktywnych alarmów.
 
-## Dalsze kroki
-
-1. **Potwierdzenie mapowania osi** (`AXIS_KEYS` w `configure.py`) i `alpha_deg` każdego węzła.
-2. **Wysyłanie `pitch`/`roll` ze wszystkich węzłów** (firmware).
-3. **Bazy θ₀** (`baseline_x/y` w `alert_config`) po zamontowaniu węzłów, z pierwszych spokojnych pomiarów.
-4. **Histereza:** alarm gaśnie dopiero poniżej 70% progu (patrz miganie w `temperature-uneven`).
-5. **E-mail** przy alarmach prawdziwego assetu.
+Wycofanie: usunąć asset „Zapadlisko” (razem z nim znikają relacja, pola i reguły alarmów) oraz atrybut
+`inactivityTimeout` z „Wezel 1”.
